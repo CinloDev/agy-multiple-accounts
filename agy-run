@@ -52,11 +52,23 @@ if [[ "${1:-}" == "--inner" ]]; then
   # missing, so no interactive "Choose password" prompt ever appears.
   # Empty password: keyring file is NOT protected at rest. Safe only because
   # the account dir is mode 700. Do not reuse with real secrets elsewhere.
-  printf '\n' | gnome-keyring-daemon --foreground --components=secrets --login >/dev/null &
+  # Keep the socket private per launch and below Linux's UNIX socket path limit.
+  control_dir=$(mktemp -d /tmp/agy-keyring.XXXXXX)
+  gnome-keyring-daemon --foreground --components=secrets --login \
+    --control-directory="$control_dir" <<< '' >/dev/null &
   kr_pid=$!
-  trap 'kill "$kr_pid" 2>/dev/null || true' EXIT
-  # wait until the private bus owns the Secret Service name
+  trap 'kill "$kr_pid" 2>/dev/null || true; wait "$kr_pid" 2>/dev/null || true; rm -rf -- "$control_dir"' EXIT
+
+  # --login waits for a second invocation to initialize the components.
+  started=false
   for _ in $(seq 1 50); do
+    if [[ $started == false && -S "$control_dir/control" ]]; then
+      if ! gnome-keyring-daemon --start --components=secrets \
+        --control-directory="$control_dir" >/dev/null; then
+        break
+      fi
+      started=true
+    fi
     if gdbus call --session --dest org.freedesktop.DBus \
       --object-path /org/freedesktop/DBus \
       --method org.freedesktop.DBus.NameHasOwner org.freedesktop.secrets 2>/dev/null \

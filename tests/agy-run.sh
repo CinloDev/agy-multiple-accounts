@@ -8,6 +8,7 @@ export LC_ALL=C
 export HOME="$scratch/home"
 export AGY_ACCOUNTS_DIR="$scratch/profiles"
 export AGY_BIN="$scratch/bin/agy"
+system_path=$PATH
 export PATH="$scratch/bin:$PATH"
 export XDG_RUNTIME_DIR="$scratch/run"
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$scratch/bin"
@@ -74,8 +75,27 @@ rotation() {
     expect 0 $'<alpha>\n' '' --next
 }
 
+keyring_real() {
+  local code=0
+  # Use the real service with a fresh profile and an inert replacement for agy.
+  PATH="$system_path" FAKE_AGY_EXIT=7 "$launcher" alpha --example > "$scratch/out" 2> "$scratch/err" || code=$?
+  if [[ $code != 7 ]]; then
+    printf 'expected fake CLI status 7 with the real keyring, got %s\n' "$code" >&2
+    grep -xF 'agy-run: private Secret Service did not become ready' "$scratch/err" >&2 || true
+    return 1
+  fi
+  cmp "$scratch/out" <(printf '<alpha>\n<--example>\n') &&
+    ! grep -q '^agy-run:' "$scratch/err"
+}
+
+keyring_real_long_path() {
+  local padding
+  printf -v padding '%090d' 0
+  AGY_ACCOUNTS_DIR="$AGY_ACCOUNTS_DIR/$padding" keyring_real
+}
+
 if (( $# == 0 )); then
-  set -- list_profiles list_missing_root keyring_not_ready keyring_ready rotation
+  set -- list_profiles list_missing_root keyring_not_ready keyring_ready rotation keyring_real keyring_real_long_path
 fi
 failed=0
 for test_case; do

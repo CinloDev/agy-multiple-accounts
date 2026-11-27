@@ -29,6 +29,6 @@ Profiles and rotation state live in `~/.local/share/agy-accounts/` by default. E
 
 ## Local checks
 
-Run `bash tests/agy-run.sh` to check listing, launch behavior, and rotation without opening Antigravity or accessing real profiles.
+Run `bash tests/agy-run.sh` to check listing, launch behavior, and rotation without opening Antigravity or accessing real profiles. The `keyring_real` check uses D-Bus and GNOME Keyring with a temporary profile and a fake `agy`; run it alone with `bash tests/agy-run.sh keyring_real`.
 
 The [Windows Antigravity Switcher](https://github.com/poachersbz/antigravity-switcher) was the starting reference. This project targets the Linux CLI, not the desktop app.
