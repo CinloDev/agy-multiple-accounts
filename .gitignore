@@ -1,0 +1,2 @@
+# Account state if AGY_ACCOUNTS_DIR is set to ./agy-accounts.
+/agy-accounts/

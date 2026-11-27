@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# agy-run: run Antigravity CLI (agy) inside an isolated per-account sandbox.
+#
+# Each account gets its own HOME, XDG_RUNTIME_DIR, private D-Bus session and
+# private gnome-keyring (Secret Service), so credentials never touch the
+# desktop keyring or another account.
+#
+# Usage:
+#   agy-run <account> [agy args...]
+#   agy-run --next [agy args...]   (round-robin over existing accounts)
+#   agy-run --list
+#
+# Env:
+#   AGY_ACCOUNTS_DIR  sandbox root (default: ~/.local/share/agy-accounts)
+#   AGY_BIN           agy binary (default: resolved from PATH once)
+set -euo pipefail
+
+ROOT="${AGY_ACCOUNTS_DIR:-$HOME/.local/share/agy-accounts}"
+
+if [[ "${1:-}" == "--list" ]]; then
+  if [[ -d "$ROOT" ]]; then
+    find "$ROOT/" -mindepth 1 -maxdepth 1 -type d -regex '.*/[a-z0-9_-]+' -printf '%f\n' | sort
+  fi
+  exit 0
+fi
+
+# ---- round-robin: pick the next existing account (lexicographic order) ----
+if [[ "${1:-}" == "--next" ]]; then
+  shift
+  mkdir -p "$ROOT"; chmod 700 "$ROOT"
+  mapfile -t accts < <(find "$ROOT" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+  if (( ${#accts[@]} == 0 )); then
+    echo "no accounts in $ROOT; create one first: agy-run <name>" >&2
+    exit 1
+  fi
+  exec 9>"$ROOT/.rr.lock"
+  flock 9   # concurrent terminals must not pick the same account
+  last=$(cat "$ROOT/.rr" 2>/dev/null || true)
+  pick="${accts[0]}"
+  for a in "${accts[@]}"; do
+    if [[ "$a" > "$last" ]]; then pick="$a"; break; fi
+  done
+  printf '%s' "$pick" > "$ROOT/.rr"
+  exec 9>&-
+  exec "$0" "$pick" "$@"
+fi
+
+# ---- inner stage: runs inside the private session bus ----
+if [[ "${1:-}" == "--inner" ]]; then
+  shift
+  # --login reads the password from stdin and creates the "login" keyring if
+  # missing, so no interactive "Choose password" prompt ever appears.
+  # Empty password: keyring file is NOT protected at rest. Safe only because
+  # the account dir is mode 700. Do not reuse with real secrets elsewhere.
+  printf '\n' | gnome-keyring-daemon --foreground --components=secrets --login >/dev/null &
+  kr_pid=$!
+  trap 'kill "$kr_pid" 2>/dev/null || true' EXIT
+  # wait until the private bus owns the Secret Service name
+  for _ in $(seq 1 50); do
+    if gdbus call --session --dest org.freedesktop.DBus \
+      --object-path /org/freedesktop/DBus \
+      --method org.freedesktop.DBus.NameHasOwner org.freedesktop.secrets 2>/dev/null \
+      | grep -Fxq '(true,)'; then
+      "$@"
+      exit $?
+    fi
+    sleep 0.1
+  done
+  echo 'agy-run: private Secret Service did not become ready' >&2
+  exit 1
+fi
+
+# ---- outer stage ----
+name="${1:-}"
+if [[ ! "$name" =~ ^[a-z0-9_-]+$ ]]; then
+  echo "usage: agy-run <account> [agy args...]  (account: [a-z0-9_-]+)" >&2
+  exit 2
+fi
+shift
+
+AGY_BIN="${AGY_BIN:-$(readlink -f "$(command -v agy)")}"
+acct="$ROOT/$name"
+mkdir -p "$acct/home" "$acct/run" "$acct/data"
+chmod 700 "$ROOT" "$acct" "$acct/home" "$acct/run" "$acct/data"
+
+# Keep the Wayland socket reachable so browser login can open.
+real_run="${XDG_RUNTIME_DIR:-}"
+if [[ -n "$real_run" ]]; then
+  for s in "$real_run"/wayland-*; do
+    [[ -S "$s" ]] && ln -sf "$s" "$acct/run/$(basename "$s")"
+  done
+fi
+
+export HOME="$acct/home"
+export XDG_RUNTIME_DIR="$acct/run"
+export XDG_DATA_HOME="$acct/data"
+export XDG_CONFIG_HOME="$acct/home/.config"
+export XDG_CACHE_HOME="$acct/home/.cache"
+unset DBUS_SESSION_BUS_ADDRESS GNOME_KEYRING_CONTROL SSH_AUTH_SOCK
+
+exec dbus-run-session -- "$0" --inner "$AGY_BIN" "$@"
