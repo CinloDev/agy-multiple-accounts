@@ -6,8 +6,8 @@
 # desktop keyring or another account.
 #
 # Usage:
-#   agy-run <account> [agy args...]
-#   agy-run --next [agy args...]   (round-robin over existing accounts)
+#   agy-run [--with-gh] <account> [agy args...]
+#   agy-run [--with-gh] --next [agy args...]   (round-robin over existing accounts)
 #   agy-run --list
 #
 # Env:
@@ -16,6 +16,33 @@
 set -euo pipefail
 
 ROOT="${AGY_ACCOUNTS_DIR:-$HOME/.local/share/agy-accounts}"
+
+usage() {
+  echo 'usage: agy-run [--with-gh] <account|--next> [agy args...]  (account: [a-z0-9_-]+)' >&2
+  exit 2
+}
+
+with_gh=false
+inner=false
+if [[ "${1:-}" == "--with-gh" ]]; then
+  shift
+  case ${1:-} in
+    --list|--inner|--with-gh) usage ;;
+  esac
+  [[ ${1:-} =~ ^[a-z0-9_-]+$ ]] || usage
+  set +x +a  # Never trace or automatically export the credential.
+  unset github_token
+  if ! command -v gh >/dev/null; then
+    echo 'agy-run: --with-gh requires the GitHub CLI (gh) on PATH' >&2
+    exit 1
+  fi
+  if ! github_token=$(GH_PROMPT_DISABLED=1 gh auth token --hostname github.com 2>/dev/null) || [[ -z $github_token ]]; then
+    echo 'agy-run: no GitHub CLI login for github.com; run gh auth login in your normal terminal' >&2
+    exit 1
+  fi
+  unset GH_TOKEN GITHUB_TOKEN
+  with_gh=true
+fi
 
 if [[ "${1:-}" == "--list" ]]; then
   if [[ -d "$ROOT" ]]; then
@@ -42,22 +69,64 @@ if [[ "${1:-}" == "--next" ]]; then
   done
   printf '%s' "$pick" > "$ROOT/.rr"
   exec 9>&-
-  exec "$0" "$pick" "$@"
+  # Keep legacy dispatch, but a selected profile must never opt in to GitHub.
+  if [[ $with_gh == false && $pick != --with-gh ]]; then
+    exec "$0" "$pick" "$@"
+  fi
+  set -- "$pick" "$@"
+
+elif [[ ${1:-} == --inner ]]; then
+  inner=true
+  shift
 fi
 
-# ---- inner stage: runs inside the private session bus ----
-if [[ "${1:-}" == "--inner" ]]; then
-  shift
+cleanup_session() {
+  local pid
+  for pid in "${agy_pid:-}" "${kr_pid:-}" "${bus_pid:-}"; do
+    if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
+  done
+  # Do not let an uncooperative CLI delay tearing down the private services.
+  for pid in "${kr_pid:-}" "${bus_pid:-}"; do
+    if [[ -n $pid ]]; then wait "$pid" 2>/dev/null || true; fi
+  done
+  rm -rf -- "$control_dir"
+}
+
+start_session() {
+  # Keep the socket private per launch and below Linux's UNIX socket path limit.
+  control_dir=$(mktemp -d /tmp/agy-keyring.XXXXXX)
+  trap cleanup_session EXIT
+  if [[ $with_gh == true ]]; then
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    # Only the bus address crosses back to this shell. The daemon is a sibling
+    # of the CLI, and has no credential in its arguments, environment or FDs.
+    dbus-daemon --session --nofork --print-address=1 > "$control_dir/bus-address" &
+    bus_pid=$!
+    local attempt
+    for ((attempt=0; attempt<50; attempt++)); do
+      if [[ -s $control_dir/bus-address ]] &&
+          IFS= read -r DBUS_SESSION_BUS_ADDRESS < "$control_dir/bus-address" &&
+          [[ -n $DBUS_SESSION_BUS_ADDRESS ]]; then
+        export DBUS_SESSION_BUS_ADDRESS
+        break
+      fi
+      kill -0 "$bus_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} || $attempt == 50 ]]; then
+      echo 'agy-run: private D-Bus session did not start' >&2
+      return 1
+    fi
+  fi
+
   # --login reads the password from stdin and creates the "login" keyring if
   # missing, so no interactive "Choose password" prompt ever appears.
   # Empty password: keyring file is NOT protected at rest. Safe only because
   # the account dir is mode 700. Do not reuse with real secrets elsewhere.
-  # Keep the socket private per launch and below Linux's UNIX socket path limit.
-  control_dir=$(mktemp -d /tmp/agy-keyring.XXXXXX)
   gnome-keyring-daemon --foreground --components=secrets --login \
     --control-directory="$control_dir" <<< '' >/dev/null &
   kr_pid=$!
-  trap 'kill "$kr_pid" 2>/dev/null || true; wait "$kr_pid" 2>/dev/null || true; rm -rf -- "$control_dir"' EXIT
 
   # --login waits for a second invocation to initialize the components.
   started=false
@@ -73,13 +142,30 @@ if [[ "${1:-}" == "--inner" ]]; then
       --object-path /org/freedesktop/DBus \
       --method org.freedesktop.DBus.NameHasOwner org.freedesktop.secrets 2>/dev/null \
       | grep -Fxq '(true,)'; then
-      "$@"
+      if [[ $with_gh == true ]]; then
+        # An explicit stdin redirection preserves interactive input when
+        # running asynchronously so Bash can process PID-only signals in wait.
+        GH_TOKEN="$github_token" "$@" <&0 &
+        agy_pid=$!
+        unset github_token
+        local status=0
+        wait "$agy_pid" || status=$?
+        agy_pid=
+        return "$status"
+      else
+        "$@"
+      fi
       exit $?
     fi
     sleep 0.1
   done
   echo 'agy-run: private Secret Service did not become ready' >&2
-  exit 1
+  return 1
+}
+
+if [[ ${inner:-false} == true ]]; then
+  start_session "$@"
+  exit $?
 fi
 
 # ---- outer stage ----
@@ -110,4 +196,8 @@ export XDG_CONFIG_HOME="$acct/home/.config"
 export XDG_CACHE_HOME="$acct/home/.cache"
 unset DBUS_SESSION_BUS_ADDRESS GNOME_KEYRING_CONTROL SSH_AUTH_SOCK
 
+if [[ $with_gh == true ]]; then
+  start_session "$AGY_BIN" "$@"
+  exit $?
+fi
 exec dbus-run-session -- "$0" --inner "$AGY_BIN" "$@"
