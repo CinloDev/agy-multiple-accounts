@@ -31,14 +31,22 @@ case ${0##*/} in
   gdbus) printf '(%s,)\n' "$FAKE_SECRET_SERVICE" ;;
   sleep) [[ $FAKE_SECRET_SERVICE == true ]] && exec /bin/sleep "$@"; exit 0 ;;
   gh)
-    [[ "$*" == 'auth token --hostname github.com' && "$HOME" == "$HOST_HOME" ]] || exit 41
-    printf '<gh called>\n' >> "$GH_CALLS"
-    if [[ ${FAKE_GH_LOGIN:-} == yes ]]; then
-      printf 'test-github-token\n'
-    else
-      printf 'private gh error\n' >&2
-      exit 1
-    fi ;;
+    case "$*" in
+      'auth token --hostname github.com')
+        [[ "$HOME" == "$HOST_HOME" ]] || exit 41
+        printf '<gh called>\n' >> "$GH_CALLS"
+        if [[ ${FAKE_GH_LOGIN:-} == yes ]]; then
+          printf 'test-github-token\n'
+        else
+          printf 'private gh error\n' >&2
+          exit 1
+        fi ;;
+      'auth git-credential get')
+        [[ -n ${GH_TOKEN:-} ]] || exit 1
+        cat > /dev/null
+        printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN" ;;
+      *) exit 41 ;;
+    esac ;;
   agy)
     profile=${HOME%/home}
     printf '<%s>\n' "${profile##*/}" "$@"
@@ -49,6 +57,18 @@ case ${0##*/} in
         '') printf '<github unavailable>\n' ;;
         *) exit 42 ;;
       esac
+    fi
+    if [[ ${CHECK_GIT:-} == yes ]]; then
+      mapfile -t values < <(git config --get-all credential.https://github.com.helper)
+      printf '<helper:%s>\n' "${values[@]}"
+      printf '<name:%s>\n' "$(git config user.name)"
+      printf '<email:%s>\n' "$(git config user.email)"
+      printf '<insteadof:%s>\n' "$(git config --get-all url.https://github.com/.insteadOf)"
+      printf '<credential:%s>\n' "$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill | grep '^password=')"
+      while IFS='=' read -r key value; do
+        [[ $key == GIT_CONFIG_* && $value == *test-github-token* ]] && printf '<token in %s>\n' "$key"
+      done < <(env)
+      [[ ! -e $HOME/.gitconfig ]] || printf '<profile .gitconfig>\n'
     fi
     if [[ ${CHECK_STDIN:-} == yes ]]; then
       IFS= read -r line && [[ $line == 'interactive input' ]] || exit 46
@@ -101,11 +121,11 @@ list_missing_root() {
 }
 
 keyring_not_ready() {
-  FAKE_SECRET_SERVICE=false expect 1 '' $'agy-run: private Secret Service did not become ready\n' alpha --example
+  FAKE_SECRET_SERVICE=false expect 1 '' $'agy-run: private Secret Service did not become ready\n' --no-gh alpha --example
 }
 
 keyring_ready() {
-  FAKE_SECRET_SERVICE=true FAKE_AGY_EXIT=7 expect 7 $'<alpha>\n<--example>\n<two words>\n' '' alpha --example 'two words'
+  FAKE_SECRET_SERVICE=true FAKE_AGY_EXIT=7 expect 7 $'<alpha>\n<--example>\n<two words>\n' '' --no-gh alpha --example 'two words'
 }
 
 rotation_flag_named_profile() {
@@ -113,40 +133,48 @@ rotation_flag_named_profile() {
   export HOST_HOME="$HOME" GH_CALLS="$scratch/github-rotation-calls"
   export FAKE_SECRET_SERVICE=true FAKE_GH_LOGIN=yes CHECK_GH_TOKEN=yes
   local failed=0
-  expect 0 $'<--with-gh>\n<personal>\n<github unavailable>\n' '' --next personal || failed=1
+  expect 0 $'<--with-gh>\n<personal>\n<github unavailable>\n' '' --no-gh --next personal || failed=1
   if [[ -e $GH_CALLS ]]; then
-    printf 'rotation without opt-in called gh\n' >&2
+    printf 'rotation with --no-gh called gh\n' >&2
     failed=1
   fi
   cmp "$AGY_ACCOUNTS_DIR/.rr" <(printf '%s' --with-gh) || failed=1
   expect 0 $'<personal>\n<github available>\n' '' --with-gh --next || failed=1
+  # Default mode: the first argument decides, never the picked directory name.
+  expect 0 $'<--with-gh>\n<github available>\n' '' --next || failed=1
+  cmp "$GH_CALLS" <(printf '<gh called>\n<gh called>\n') || failed=1
   return "$failed"
 }
 
 rotation_legacy_list() {
   mkdir -p "$AGY_ACCOUNTS_DIR/--list"
   export FAKE_SECRET_SERVICE=true
-  expect 0 $'--list\n' '' --next personal &&
+  export HOST_HOME="$HOME" GH_CALLS="$scratch/legacy-list-calls" FAKE_GH_LOGIN=no
+  expect 0 $'--list\n' '' --no-gh --next personal &&
     cmp "$AGY_ACCOUNTS_DIR/.rr" <(printf '%s' --list) &&
+    [[ ! -e $AGY_ACCOUNTS_DIR/--list/home ]] &&
+    [[ ! -e $GH_CALLS ]] &&
+    expect 0 $'--list\n' $'agy-run: no GitHub CLI login for github.com; starting without GitHub access (run gh auth login in your normal terminal, or use --no-gh)\n' --next personal &&
+    cmp "$GH_CALLS" <(printf '<gh called>\n') &&
     [[ ! -e $AGY_ACCOUNTS_DIR/--list/home ]]
 }
 
 rotation() {
   mkdir -p "$AGY_ACCOUNTS_DIR/bravo" "$AGY_ACCOUNTS_DIR/alpha"
   export FAKE_SECRET_SERVICE=true
-  expect 0 $'<alpha>\n<--example>\n' '' --next --example &&
-    expect 0 $'<bravo>\n' '' --next &&
-    expect 0 $'<alpha>\n' '' --next
+  expect 0 $'<alpha>\n<--example>\n' '' --no-gh --next --example &&
+    expect 0 $'<bravo>\n' '' --no-gh --next &&
+    expect 0 $'<alpha>\n' '' --no-gh --next
 }
 
 github_opt_in() {
   export HOST_HOME="$HOME" GH_CALLS="$scratch/github-calls"
   export FAKE_SECRET_SERVICE=true FAKE_GH_LOGIN=yes CHECK_GH_TOKEN=yes
-  expect 0 $'<alpha>\n<--with-gh>\n<github unavailable>\n' '' alpha --with-gh &&
+  expect 0 $'<alpha>\n<--with-gh>\n<github unavailable>\n' '' --no-gh alpha --with-gh &&
     [[ ! -e $GH_CALLS ]] &&
     expect 0 $'<alpha>\n<--example>\n<github available>\n' '' --with-gh alpha --example &&
     expect 0 $'<alpha>\n<github available>\n' '' --with-gh --next &&
-    expect 0 $'<alpha>\n<github unavailable>\n' '' --next &&
+    expect 0 $'<alpha>\n<github unavailable>\n' '' --no-gh --next &&
     cmp "$GH_CALLS" <(printf '<gh called>\n<gh called>\n')
 }
 
@@ -156,18 +184,18 @@ github_login_failure() {
   export FAKE_SECRET_SERVICE=true FAKE_GH_LOGIN=no
   expect 1 '' "$error" --with-gh alpha &&
     expect 0 '' '' --list &&
-    expect 0 $'<alpha>\n' '' alpha &&
-    expect 0 $'<bravo>\n' '' bravo &&
-    expect 0 $'<alpha>\n' '' --next &&
+    expect 0 $'<alpha>\n' '' --no-gh alpha &&
+    expect 0 $'<bravo>\n' '' --no-gh bravo &&
+    expect 0 $'<alpha>\n' '' --no-gh --next &&
     expect 1 '' "$error" --with-gh --next &&
-    expect 0 $'<bravo>\n' '' --next &&
+    expect 0 $'<bravo>\n' '' --no-gh --next &&
     cmp "$GH_CALLS" <(printf '<gh called>\n<gh called>\n')
 }
 
 keyring_real() {
   local code=0
   # Use the real service with a fresh profile and an inert replacement for agy.
-  PATH="$system_path" FAKE_AGY_EXIT=7 "$launcher" alpha --example > "$scratch/out" 2> "$scratch/err" || code=$?
+  PATH="$system_path" FAKE_AGY_EXIT=7 "$launcher" --no-gh alpha --example > "$scratch/out" 2> "$scratch/err" || code=$?
   if [[ $code != 7 ]]; then
     printf 'expected fake CLI status 7 with the real keyring, got %s\n' "$code" >&2
     grep -xF 'agy-run: private Secret Service did not become ready' "$scratch/err" >&2 || true
@@ -288,6 +316,90 @@ github_bus_start_failure() {
   expect 1 '' $'agy-run: private D-Bus session did not start\n' --with-gh alpha
 }
 
+# PATH with stubs and basic tools, but no gh.
+restricted_path() {
+  local dir=$1 tool
+  mkdir -p "$dir"
+  for tool in dbus-run-session gnome-keyring-daemon gdbus sleep agy; do
+    ln -sf "$scratch/bin/stub" "$dir/$tool"
+  done
+  for tool in env bash diff mkdir chmod ln readlink find sort cat flock mktemp rm seq grep dirname; do
+    ln -sf "$(PATH="$system_path" command -v "$tool")" "$dir/$tool"
+  done
+}
+
+github_default_login() {
+  export HOST_HOME="$HOME" GH_CALLS="$scratch/default-calls"
+  export FAKE_SECRET_SERVICE=true FAKE_GH_LOGIN=yes CHECK_GH_TOKEN=yes
+  expect 0 $'<alpha>\n<--example>\n<github available>\n' '' alpha --example &&
+    cmp "$GH_CALLS" <(printf '<gh called>\n') &&
+    expect 0 $'<alpha>\n<github available>\n' '' --next &&
+    cmp "$GH_CALLS" <(printf '<gh called>\n<gh called>\n') &&
+    expect 0 $'alpha\n' '' --list &&
+    cmp "$GH_CALLS" <(printf '<gh called>\n<gh called>\n')
+}
+
+github_default_no_login() {
+  local warning=$'agy-run: no GitHub CLI login for github.com; starting without GitHub access (run gh auth login in your normal terminal, or use --no-gh)\n'
+  export HOST_HOME="$HOME" GH_CALLS="$scratch/default-nologin-calls"
+  export FAKE_SECRET_SERVICE=true FAKE_GH_LOGIN=no CHECK_GH_TOKEN=yes
+  FAKE_AGY_EXIT=7 expect 7 $'<alpha>\n<--example>\n<github unavailable>\n' "$warning" alpha --example &&
+    cmp "$GH_CALLS" <(printf '<gh called>\n')
+}
+
+github_default_no_cli() {
+  local warning=$'agy-run: GitHub CLI (gh) not found; starting without GitHub access (use --no-gh to hide this)\n'
+  local bin="$scratch/restricted"
+  restricted_path "$bin"
+  export HOST_HOME="$HOME" GH_CALLS="$scratch/default-nocli-calls"
+  export FAKE_SECRET_SERVICE=true FAKE_GH_LOGIN=yes CHECK_GH_TOKEN=yes
+  PATH="$bin" FAKE_AGY_EXIT=3 expect 3 $'<alpha>\n<--example>\n<github unavailable>\n' "$warning" alpha --example &&
+    PATH="$bin" expect 0 $'<alpha>\n<github unavailable>\n' "$warning" --next &&
+    PATH="$bin" expect 0 $'<alpha>\n<github unavailable>\n' '' --no-gh alpha &&
+    [[ ! -e $GH_CALLS ]]
+}
+
+github_no_gh_flag() {
+  local usage=$'usage: agy-run [--with-gh|--no-gh] <account|--next> [agy args...]  (account: [a-z0-9_-]+)\n'
+  export HOST_HOME="$HOME" GH_CALLS="$scratch/no-gh-calls"
+  export FAKE_SECRET_SERVICE=true FAKE_GH_LOGIN=yes CHECK_GH_TOKEN=yes
+  expect 0 $'<alpha>\n<--example>\n<github unavailable>\n' '' --no-gh alpha --example &&
+    expect 0 $'<alpha>\n<github unavailable>\n' '' --no-gh --next &&
+    expect 2 '' "$usage" --no-gh --list &&
+    expect 2 '' "$usage" --no-gh --inner &&
+    expect 2 '' "$usage" --no-gh --with-gh &&
+    expect 2 '' "$usage" --no-gh --no-gh &&
+    expect 2 '' "$usage" --no-gh Bad &&
+    expect 2 '' "$usage" --with-gh --no-gh &&
+    [[ ! -e $GH_CALLS ]]
+}
+
+github_next_soft_failure() {
+  local warning=$'agy-run: no GitHub CLI login for github.com; starting without GitHub access (run gh auth login in your normal terminal, or use --no-gh)\n'
+  mkdir -p "$AGY_ACCOUNTS_DIR/alpha" "$AGY_ACCOUNTS_DIR/bravo"
+  export HOST_HOME="$HOME" GH_CALLS="$scratch/next-soft-calls"
+  export FAKE_SECRET_SERVICE=true FAKE_GH_LOGIN=no CHECK_GH_TOKEN=yes
+  expect 0 $'<alpha>\n<--example>\n<github unavailable>\n' "$warning" --next --example &&
+    cmp "$GH_CALLS" <(printf '<gh called>\n') &&
+    expect 0 $'<bravo>\n<github unavailable>\n' "$warning" --next &&
+    cmp "$GH_CALLS" <(printf '<gh called>\n<gh called>\n')
+}
+
+github_git_config() {
+  export HOST_HOME="$HOME" GH_CALLS="$scratch/git-config-calls"
+  export FAKE_SECRET_SERVICE=true FAKE_GH_LOGIN=yes CHECK_GH_TOKEN=yes CHECK_GIT=yes
+  export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+  printf '[user]\n\tname = Test User\n\temail = test@example.invalid\n' > "$HOME/.gitconfig"
+  local expected
+  expected=$'<alpha>\n<github available>\n'
+  expected+=$'<helper:>\n'"<helper:!'$scratch/bin/gh' auth git-credential>"$'\n'
+  expected+=$'<name:Test User>\n<email:test@example.invalid>\n<insteadof:git@github.com:>\n'
+  expected+=$'<credential:password=test-github-token>\n'
+  expect 0 "$expected" '' alpha &&
+    [[ ! -e $AGY_ACCOUNTS_DIR/alpha/home/.gitconfig ]] &&
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat expect 0 "$expected" '' alpha
+}
+
 keyring_real_long_path() {
   local padding
   printf -v padding '%090d' 0
@@ -296,7 +408,7 @@ keyring_real_long_path() {
 
 launch=()
 if (( $# == 0 )); then
-  set -- list_profiles list_missing_root keyring_not_ready keyring_ready rotation rotation_legacy_list rotation_flag_named_profile github_opt_in github_login_failure github_requires_cli github_real_keyring github_runner_isolation github_term_cleanup github_bus_start_failure keyring_real keyring_real_long_path
+  set -- list_profiles list_missing_root keyring_not_ready keyring_ready rotation rotation_legacy_list rotation_flag_named_profile github_default_login github_default_no_login github_default_no_cli github_no_gh_flag github_next_soft_failure github_git_config github_opt_in github_login_failure github_requires_cli github_real_keyring github_runner_isolation github_term_cleanup github_bus_start_failure keyring_real keyring_real_long_path
 fi
 failed=0
 for test_case; do

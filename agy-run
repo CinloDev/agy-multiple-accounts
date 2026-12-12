@@ -6,9 +6,16 @@
 # desktop keyring or another account.
 #
 # Usage:
-#   agy-run [--with-gh] <account> [agy args...]
-#   agy-run [--with-gh] --next [agy args...]   (round-robin over existing accounts)
+#   agy-run [--with-gh|--no-gh] <account> [agy args...]
+#   agy-run [--with-gh|--no-gh] --next [agy args...]   (round-robin over existing accounts)
 #   agy-run --list
+#
+# GitHub access (your main host gh login, shared by every profile) is on by
+# default: agy gets GH_TOKEN plus git config (gh credential helper, your
+# user.name/user.email, https instead of SSH remotes) through the environment.
+# If gh is missing or logged out, one warning is printed and agy starts without it.
+#   --no-gh    never call gh; start without GitHub access
+#   --with-gh  require GitHub access; fail (exit 1) if gh is missing or logged out
 #
 # Env:
 #   AGY_ACCOUNTS_DIR  sandbox root (default: ~/.local/share/agy-accounts)
@@ -18,30 +25,84 @@ set -euo pipefail
 ROOT="${AGY_ACCOUNTS_DIR:-$HOME/.local/share/agy-accounts}"
 
 usage() {
-  echo 'usage: agy-run [--with-gh] <account|--next> [agy args...]  (account: [a-z0-9_-]+)' >&2
+  echo 'usage: agy-run [--with-gh|--no-gh] <account|--next> [agy args...]  (account: [a-z0-9_-]+)' >&2
   exit 2
 }
 
-with_gh=false
-inner=false
-if [[ "${1:-}" == "--with-gh" ]]; then
-  shift
-  case ${1:-} in
-    --list|--inner|--with-gh) usage ;;
-  esac
-  [[ ${1:-} =~ ^[a-z0-9_-]+$ ]] || usage
+quote_sh() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+# Resolve the host GitHub login (before HOME is switched). $1: strict | soft.
+# On success sets github_token and git_cfg (key/value pairs, no secrets).
+resolve_github() {
+  local mode=$1 gh_bin name email
   set +x +a  # Never trace or automatically export the credential.
   unset github_token
-  if ! command -v gh >/dev/null; then
-    echo 'agy-run: --with-gh requires the GitHub CLI (gh) on PATH' >&2
-    exit 1
+  if ! gh_bin=$(command -v gh) || [[ $gh_bin != /* ]]; then
+    if [[ $mode == strict ]]; then
+      echo 'agy-run: --with-gh requires the GitHub CLI (gh) on PATH' >&2
+      exit 1
+    fi
+    echo 'agy-run: GitHub CLI (gh) not found; starting without GitHub access (use --no-gh to hide this)' >&2
+    return 1
   fi
   if ! github_token=$(GH_PROMPT_DISABLED=1 gh auth token --hostname github.com 2>/dev/null) || [[ -z $github_token ]]; then
-    echo 'agy-run: no GitHub CLI login for github.com; run gh auth login in your normal terminal' >&2
-    exit 1
+    unset github_token
+    if [[ $mode == strict ]]; then
+      echo 'agy-run: no GitHub CLI login for github.com; run gh auth login in your normal terminal' >&2
+      exit 1
+    fi
+    echo 'agy-run: no GitHub CLI login for github.com; starting without GitHub access (run gh auth login in your normal terminal, or use --no-gh)' >&2
+    return 1
   fi
   unset GH_TOKEN GITHUB_TOKEN
-  with_gh=true
+  git_cfg=(
+    credential.https://github.com.helper ''
+    credential.https://github.com.helper "!$(quote_sh "$gh_bin") auth git-credential"
+  )
+  name='' email=''
+  if command -v git >/dev/null; then
+    name=$(git config --global --get user.name 2>/dev/null || true)
+    email=$(git config --global --get user.email 2>/dev/null || true)
+  fi
+  if [[ -n $name ]]; then git_cfg+=(user.name "$name"); fi
+  if [[ -n $email ]]; then git_cfg+=(user.email "$email"); fi
+  git_cfg+=(url.https://github.com/.insteadOf git@github.com:)
+}
+
+# Append git config to agy's environment, after any existing entries.
+export_git_config() {
+  local n=${GIT_CONFIG_COUNT:-0} i
+  [[ $n =~ ^[0-9]+$ ]] || n=0
+  for ((i=0; i<${#git_cfg[@]}; i+=2)); do
+    export "GIT_CONFIG_KEY_$n=${git_cfg[i]}" "GIT_CONFIG_VALUE_$n=${git_cfg[i+1]}"
+    n=$((n+1))
+  done
+  export GIT_CONFIG_COUNT=$n
+}
+
+# default: try GitHub, warn if unavailable; off: never call gh; strict: require it.
+gh_mode=default
+if [[ -n ${AGY_RUN_INTERNAL_NO_GH:-} ]]; then
+  unset AGY_RUN_INTERNAL_NO_GH  # internal --next re-exec marker; never reaches agy
+  gh_mode=off
+fi
+with_gh=false
+inner=false
+git_cfg=()
+if [[ "${1:-}" == "--with-gh" || "${1:-}" == "--no-gh" ]]; then
+  flag=$1
+  shift
+  case ${1:-} in
+    --list|--inner|--with-gh|--no-gh) usage ;;
+  esac
+  [[ ${1:-} =~ ^[a-z0-9_-]+$ ]] || usage
+  if [[ $flag == --no-gh ]]; then
+    gh_mode=off
+  else
+    resolve_github strict
+    with_gh=true
+    gh_mode=strict
+  fi
 fi
 
 if [[ "${1:-}" == "--list" ]]; then
@@ -69,15 +130,23 @@ if [[ "${1:-}" == "--next" ]]; then
   done
   printf '%s' "$pick" > "$ROOT/.rr"
   exec 9>&-
-  # Keep legacy dispatch, but a selected profile must never opt in to GitHub.
-  if [[ $with_gh == false && $pick != --with-gh ]]; then
-    exec "$0" "$pick" "$@"
+  if [[ $gh_mode == default ]]; then
+    if resolve_github soft; then with_gh=true; fi
+    gh_mode=resolved
+  fi
+  # Keep legacy dispatch for the non-GitHub path; the marker stops a second
+  # gh call or warning. A selected profile name never selects the mode.
+  if [[ $with_gh == false && $pick != --with-gh && $pick != --no-gh ]]; then
+    AGY_RUN_INTERNAL_NO_GH=1 exec "$0" "$pick" "$@"
   fi
   set -- "$pick" "$@"
 
 elif [[ ${1:-} == --inner ]]; then
   inner=true
   shift
+
+elif [[ $gh_mode == default && ${1:-} =~ ^[a-z0-9_-]+$ ]]; then
+  if resolve_github soft; then with_gh=true; fi
 fi
 
 cleanup_session() {
@@ -145,6 +214,7 @@ start_session() {
       if [[ $with_gh == true ]]; then
         # An explicit stdin redirection preserves interactive input when
         # running asynchronously so Bash can process PID-only signals in wait.
+        export_git_config
         GH_TOKEN="$github_token" "$@" <&0 &
         agy_pid=$!
         unset github_token

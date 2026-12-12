@@ -23,18 +23,27 @@ If the profile's private Secret Service does not become ready, the launcher repo
 
 `--next` cycles through profile directories and wraps back to the first. Every profile directory counts, even if you haven't finished signing in. The launcher chooses a profile only when a new session starts; it doesn't check quotas or switch an open session. Regular `agy` is not part of the rotation. To include that Google account, sign in with it separately in a named profile.
 
-## Reuse your GitHub CLI login (optional)
+## GitHub access (on by default)
 
-If `gh` is installed and signed in to `github.com` in your normal terminal, opt in for a single launch. The opt-in path starts its private bus with `dbus-daemon` directly:
+Every profile has its own home directory, so it would not see your Git settings. `agy-run` therefore shares your main GitHub login with each launch. If `gh` is installed and signed in to `github.com` in your normal terminal, `agy-run <profile>` and `agy-run --next` start Antigravity with:
+
+- `gh` access, through `GH_TOKEN` for that session.
+- `git` access to `github.com` over HTTPS, using `gh auth git-credential` as the credential helper.
+- Your `user.name` and `user.email` from your global Git config, if set.
+- `git@github.com:` remotes rewritten to HTTPS, so SSH-style remotes work without SSH keys.
+
+Git settings are passed through `GIT_CONFIG_*` environment variables, so nothing is written to the profile. The Google sign-in stays separate for each profile. Only `git` and `gh` are covered, not npm, Docker, or SSH. This path starts its private bus with `dbus-daemon` directly.
 
 ```bash
-agy-run --with-gh personal  # Open a named profile with GitHub access.
-agy-run --with-gh --next    # Rotate to the next profile with GitHub access.
+agy-run personal            # GitHub access on.
+agy-run --next              # Rotate to the next profile, GitHub access on.
+agy-run --no-gh personal    # Never call gh; start without GitHub access.
+agy-run --with-gh personal  # Require GitHub access; fail if it is unavailable.
 ```
 
-Put `--with-gh` first. If you need to sign in, run `gh auth login --hostname github.com` in your normal terminal. If `gh` or the login is unavailable, the opted-in launch fails without creating a profile or advancing rotation.
+Put `--no-gh` or `--with-gh` first. If `gh` is missing or not signed in, the default launch still opens the profile and prints one warning on stderr, for example `no GitHub CLI login for github.com; starting without GitHub access`. To sign in, run `gh auth login --hostname github.com` in your normal terminal, or use `--no-gh` to skip the check. With `--with-gh`, a missing `gh` or login fails without creating a profile or advancing rotation. `--list` never calls `gh`.
 
-The launcher passes the GitHub credential to Antigravity as `GH_TOKEN` for that session. Antigravity and its subprocesses can use the permissions of that credential, so opt in only for sessions you trust. The launcher does not save a copy in the profile, share your home directory, enable SSH, or change the Google sign-in. Launch without `--with-gh` to keep the previous behavior. This separation is not a security sandbox against other processes running as your Linux user.
+Antigravity and its subprocesses can use the permissions of that credential, so use `--no-gh` for sessions you don't trust. The launcher does not save a copy in the profile, share your home directory, enable SSH, or change the Google sign-in. This separation is not a security sandbox against other processes running as your Linux user.
 
 ## Local account data
 
@@ -42,6 +51,6 @@ Profiles and rotation state live in `~/.local/share/agy-accounts/` by default. E
 
 ## Local checks
 
-Run `bash tests/agy-run.sh` to check listing, launch behavior, and rotation without opening Antigravity or accessing real profiles. The `keyring_real` check uses D-Bus and GNOME Keyring with a temporary profile and a fake `agy`; run it alone with `bash tests/agy-run.sh keyring_real`. The GitHub checks use a fake `gh` and never read your real GitHub login.
+Run `bash tests/agy-run.sh` to check listing, launch behavior, and rotation without opening Antigravity or accessing real profiles. The `keyring_real` check uses D-Bus and GNOME Keyring with a temporary profile and a fake `agy`; run it alone with `bash tests/agy-run.sh keyring_real`. The GitHub checks use a fake `gh` and your system `git`, and never read your real GitHub login.
 
 The [Windows Antigravity Switcher](https://github.com/poachersbz/antigravity-switcher) was the starting reference. This project targets the Linux CLI, not the desktop app.
